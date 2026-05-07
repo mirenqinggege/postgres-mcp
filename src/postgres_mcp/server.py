@@ -5,6 +5,7 @@ import logging
 import os
 import signal
 import sys
+from contextvars import ContextVar
 from enum import Enum
 from typing import Any
 from typing import List
@@ -21,6 +22,11 @@ from mcp.types import ToolAnnotations
 from pydantic import Field
 from pydantic import validate_call
 from starlette.middleware.cors import CORSMiddleware
+from starlette.requests import Request
+from starlette.types import ASGIApp
+from starlette.types import Receive
+from starlette.types import Scope
+from starlette.types import Send
 
 from postgres_mcp.index.dta_calc import DatabaseTuningAdvisor
 
@@ -40,6 +46,9 @@ from .sql import check_hypopg_installation_status
 from .sql import obfuscate_password
 from .sql.sql_file_executor import SqlFileExecutor
 from .top_queries import TopQueriesCalc
+
+# Context variable to store database URI from HTTP headers
+database_uri_context: ContextVar[Optional[str]] = ContextVar("database_uri", default=None)
 
 # Type alias for MCP Context to avoid generic type argument warnings
 McpContext = Context[ServerSession, Any, Any]
@@ -125,14 +134,24 @@ async def get_sql_driver_for_session(ctx: Optional[McpContext] = None) -> Union[
             session = ctx.request_context.session
             session_id = str(ctx.request_id)
 
-            # Get database URI from session params
-            database_uri = get_session_database_uri(session)
+            # Try to get database URI from multiple sources:
+            # 1. HTTP headers (via middleware/contextvar) - for MCP Inspector
+            # 2. Initialize request params (extra="allow") - for standard MCP clients
+            database_uri = database_uri_context.get()
+
+            if database_uri is None:
+                database_uri = get_session_database_uri(session)
 
             # Get or create session connection
             session_pool = await session_connection_manager.get_connection(session_id, database_uri)
 
             if session_pool is None:
-                raise ValueError("No database connection available for this session. Please provide databaseUri in the initialize request.")
+                raise ValueError(
+                    "No database connection available for this session. "
+                    "Please provide databaseUri via: "
+                    "1) HTTP header 'X-Database-Uri' or 'Database-Uri', "
+                    "2) Initialize request params 'databaseUri' field"
+                )
 
             base_driver = SqlDriver(conn=session_pool)
         except LookupError:
@@ -801,11 +820,13 @@ async def main():
         mcp.settings.host = args.sse_host
         mcp.settings.port = args.sse_port
 
-        # Get SSE app and add CORS middleware if enabled
+        # Get SSE app and add middleware
         app = mcp.sse_app()
+        app.add_middleware(DatabaseUriMiddleware)
         if args.cors:
             app = add_cors_middleware(app)
             logger.info("CORS enabled for SSE transport")
+        logger.info("Database URI middleware enabled (supports X-Database-Uri header)")
 
         # Run with uvicorn
         config = uvicorn.Config(
@@ -824,11 +845,13 @@ async def main():
         if args.stateless_http:
             logger.info("Running streamable-http in stateless mode")
 
-        # Get streamable-http app and add CORS middleware if enabled
+        # Get streamable-http app and add middleware
         app = mcp.streamable_http_app()
+        app.add_middleware(DatabaseUriMiddleware)
         if args.cors:
             app = add_cors_middleware(app)
             logger.info("CORS enabled for streamable-http transport")
+        logger.info("Database URI middleware enabled (supports X-Database-Uri header)")
 
         # Run with uvicorn
         config = uvicorn.Config(
@@ -852,6 +875,34 @@ def add_cors_middleware(app):
         allow_credentials=True,
     )
     return app
+
+
+class DatabaseUriMiddleware:
+    """Middleware to extract database URI from HTTP headers.
+
+    This allows MCP clients (like MCP Inspector) that only support headers
+    to pass the database connection URI.
+
+    Supported header names:
+    - X-Database-Uri
+    - Database-Uri
+    """
+
+    def __init__(self, app: ASGIApp):
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http":
+            request = Request(scope, receive)
+            # Try multiple header names for flexibility
+            database_uri = request.headers.get("x-database-uri") or request.headers.get("database-uri")
+
+            if database_uri:
+                # Store in context variable for later access
+                database_uri_context.set(database_uri)
+                logger.debug("Database URI extracted from headers for request")
+
+        await self.app(scope, receive, send)
 
 
 async def shutdown(sig=None):
