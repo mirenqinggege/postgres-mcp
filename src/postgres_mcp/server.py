@@ -711,6 +711,11 @@ async def main():
         action="store_true",
         help="Enable CORS for SSE/HTTP transport (allows cross-origin requests)",
     )
+    parser.add_argument(
+        "--stateless-http",
+        action="store_true",
+        help="Run streamable HTTP in stateless mode (no session tracking, simpler client compatibility)",
+    )
 
     args = parser.parse_args()
 
@@ -814,6 +819,10 @@ async def main():
     elif args.transport == "streamable-http":
         mcp.settings.host = args.streamable_http_host
         mcp.settings.port = args.streamable_http_port
+        mcp.settings.stateless_http = args.stateless_http
+
+        if args.stateless_http:
+            logger.info("Running streamable-http in stateless mode")
 
         # Get streamable-http app and add CORS middleware if enabled
         app = mcp.streamable_http_app()
