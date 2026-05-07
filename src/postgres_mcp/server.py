@@ -20,7 +20,6 @@ from mcp.server.session import ServerSession
 from mcp.types import ToolAnnotations
 from pydantic import Field
 from pydantic import validate_call
-from starlette.middleware import Middleware
 from starlette.middleware.cors import CORSMiddleware
 
 from postgres_mcp.index.dta_calc import DatabaseTuningAdvisor
@@ -835,24 +834,15 @@ async def main():
 
 def add_cors_middleware(app):
     """Add CORS middleware to Starlette app."""
-    from starlette.applications import Starlette
-
-    # Add CORS middleware
-    cors_middleware = Middleware(
+    # Add CORS middleware directly to the app
+    app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
         allow_methods=["*"],
         allow_headers=["*"],
         allow_credentials=True,
     )
-
-    # Create new app with CORS middleware
-    return Starlette(
-        debug=app.debug,
-        routes=app.routes,
-        middleware=[cors_middleware, *list(app.middleware)],
-        lifespan=app.lifespan_context if hasattr(app, "lifespan_context") else None,
-    )
+    return app
 
 
 async def shutdown(sig=None):
