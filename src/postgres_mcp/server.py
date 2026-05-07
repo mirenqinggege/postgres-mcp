@@ -13,12 +13,15 @@ from typing import Optional
 from typing import Union
 
 import mcp.types as types
+import uvicorn
 from mcp.server.fastmcp import Context
 from mcp.server.fastmcp import FastMCP
 from mcp.server.session import ServerSession
 from mcp.types import ToolAnnotations
 from pydantic import Field
 from pydantic import validate_call
+from starlette.middleware import Middleware
+from starlette.middleware.cors import CORSMiddleware
 
 from postgres_mcp.index.dta_calc import DatabaseTuningAdvisor
 
@@ -704,6 +707,11 @@ async def main():
         default=8000,
         help="Port for streamable HTTP server (default: 8000)",
     )
+    parser.add_argument(
+        "--cors",
+        action="store_true",
+        help="Enable CORS for SSE/HTTP transport (allows cross-origin requests)",
+    )
 
     args = parser.parse_args()
 
@@ -788,11 +796,63 @@ async def main():
     elif args.transport == "sse":
         mcp.settings.host = args.sse_host
         mcp.settings.port = args.sse_port
-        await mcp.run_sse_async()
+
+        # Get SSE app and add CORS middleware if enabled
+        app = mcp.sse_app()
+        if args.cors:
+            app = add_cors_middleware(app)
+            logger.info("CORS enabled for SSE transport")
+
+        # Run with uvicorn
+        config = uvicorn.Config(
+            app,
+            host=args.sse_host,
+            port=args.sse_port,
+            log_level="info",
+        )
+        server = uvicorn.Server(config)
+        await server.serve()
     elif args.transport == "streamable-http":
         mcp.settings.host = args.streamable_http_host
         mcp.settings.port = args.streamable_http_port
-        await mcp.run_streamable_http_async()
+
+        # Get streamable-http app and add CORS middleware if enabled
+        app = mcp.streamable_http_app()
+        if args.cors:
+            app = add_cors_middleware(app)
+            logger.info("CORS enabled for streamable-http transport")
+
+        # Run with uvicorn
+        config = uvicorn.Config(
+            app,
+            host=args.streamable_http_host,
+            port=args.streamable_http_port,
+            log_level="info",
+        )
+        server = uvicorn.Server(config)
+        await server.serve()
+
+
+def add_cors_middleware(app):
+    """Add CORS middleware to Starlette app."""
+    from starlette.applications import Starlette
+
+    # Add CORS middleware
+    cors_middleware = Middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_methods=["*"],
+        allow_headers=["*"],
+        allow_credentials=True,
+    )
+
+    # Create new app with CORS middleware
+    return Starlette(
+        debug=app.debug,
+        routes=app.routes,
+        middleware=[cors_middleware, *list(app.middleware)],
+        lifespan=app.lifespan_context if hasattr(app, "lifespan_context") else None,
+    )
 
 
 async def shutdown(sig=None):
